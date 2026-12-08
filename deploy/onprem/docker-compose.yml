@@ -45,15 +45,23 @@ services:
       DB_READONLY_USERNAME: oms_ai_agent
       DB_READONLY_PASSWORD: ${DB_READONLY_PASSWORD:?missing DB_READONLY_PASSWORD}
       MOSAIC_OMS_FRONTEND_URL: https://${MOSAIC_HOSTNAME:?missing MOSAIC_HOSTNAME}
-      JAVA_TOOL_OPTIONS: -XX:MaxRAMPercentage=70
+      JAVA_TOOL_OPTIONS: -XX:MaxRAMPercentage=75
       TZ: UTC
+    # Hard cap so Mosaic can't starve other apps on a shared box (and vice versa).
+    mem_limit: ${APP_MEMORY_LIMIT:-2g}
     ports:
       # Only reachable from the box itself (health checks, debugging).
-      # Public traffic goes through caddy or cloudflared.
-      - "127.0.0.1:8080:8080"
+      # Public traffic goes through caddy or cloudflared. 18080 rather than
+      # 8080 so it doesn't collide with a stock Tomcat on the same box.
+      - "127.0.0.1:${APP_HOST_PORT:-18080}:8080"
 
   # INGRESS=caddy: Caddy gets a Let's Encrypt cert automatically.
   # Requires ports 80/443 forwarded to this box and DNS pointing at it.
+  #
+  # Caddy is the box's single front door: other apps get HTTPS by dropping a
+  # site file in /etc/mosaic/caddy.d/ (validated by `mosaic`, then copied to
+  # run/caddy-sites). It can reach them on the shared "web" network by
+  # container name, or on the host via host.docker.internal.
   caddy:
     image: caddy:2
     profiles: ["caddy"]
@@ -66,8 +74,12 @@ services:
       - "80:80"
       - "443:443"
       - "443:443/udp"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks: [default, web]
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ${MOSAIC_RUN_DIR:-/var/lib/mosaic/run}/caddy-sites:/etc/caddy/sites:ro
       - ${MOSAIC_DATA_DIR:-/var/lib/mosaic}/caddy/data:/data
       - ${MOSAIC_DATA_DIR:-/var/lib/mosaic}/caddy/config:/config
 
@@ -75,10 +87,18 @@ services:
   # works behind any church router. Set TUNNEL_TOKEN in config/secrets.env and
   # point the tunnel's public hostname at http://app:8080 in the Cloudflare UI.
   cloudflared:
-    image: cloudflare/cloudflared:2025.11.1
+    image: cloudflare/cloudflared:latest
     profiles: ["cloudflared"]
     restart: unless-stopped
     depends_on: [app]
     command: ["tunnel", "--no-autoupdate", "run"]
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks: [default, web]
     environment:
       TUNNEL_TOKEN: ${TUNNEL_TOKEN:-}
+
+networks:
+  # Shared with other apps on the box (created by `mosaic` if missing).
+  web:
+    external: true

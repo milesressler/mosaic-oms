@@ -10,6 +10,11 @@ on:
     branches: [main]
     paths-ignore:
       - 'deploy/onprem/**'   # box scripts/config are pulled via git, not baked into the image
+  # Weekly rebuild so base-image / Java security fixes reach the box even when
+  # no code changes. Note: GitHub pauses schedules after 60 days without repo
+  # activity; re-enable from the Actions tab if that happens.
+  schedule:
+    - cron: '23 8 * * 1'   # Mondays 08:23 UTC (~2-3am Austin)
   workflow_dispatch:
 
 concurrency:
@@ -61,6 +66,7 @@ jobs:
         with:
           context: .
           platforms: linux/amd64,linux/arm64
+          pull: true   # always fetch the latest patched base image
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

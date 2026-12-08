@@ -44,7 +44,27 @@ esac
 say "Installing packages"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq git curl openssl ca-certificates age nano >/dev/null
+apt-get install -y -qq git curl openssl ca-certificates age nano unattended-upgrades >/dev/null
+
+say "Turning on automatic security updates"
+# Security patches install daily; if one needs a reboot it happens at 4am.
+# Docker restarts every container afterwards (restart: unless-stopped).
+cat >/etc/apt/apt.conf.d/20auto-upgrades <<'EOF'
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+APT::Periodic::AutocleanInterval "7";
+EOF
+cat >/etc/apt/apt.conf.d/52mosaic-unattended <<'EOF'
+// Managed by Mosaic install.sh
+Unattended-Upgrade::Origins-Pattern {
+        "origin=Docker";
+};
+Unattended-Upgrade::Remove-Unused-Kernel-Packages "true";
+Unattended-Upgrade::Remove-Unused-Dependencies "true";
+Unattended-Upgrade::Automatic-Reboot "true";
+Unattended-Upgrade::Automatic-Reboot-Time "04:00";
+EOF
+systemctl enable --now unattended-upgrades >/dev/null 2>&1 || true
 
 if ! command -v docker >/dev/null || ! docker compose version >/dev/null 2>&1; then
   say "Installing Docker"
@@ -71,7 +91,26 @@ else
   git clone -q --branch "$BRANCH" "$REPO_URL" "$SRC"
 fi
 
-mkdir -p "$ETC" "$DATA"/{backups,state,run}
+mkdir -p "$ETC/caddy.d" "$DATA"/{backups,state,run}
+if [[ ! -f "$ETC/caddy.d/EXAMPLE.txt" ]]; then
+  cat >"$ETC/caddy.d/EXAMPLE.txt" <<'EOF'
+Give another app on this box its own HTTPS address:
+
+  1. Create a file here ending in .caddy, e.g. /etc/mosaic/caddy.d/tools.caddy :
+
+       tools.mosaicstreetministry.com {
+           reverse_proxy tomcat:8080
+       }
+
+     Use the container name if the app runs in Docker on the "web" network,
+     or host.docker.internal:PORT if it runs directly on this machine.
+
+  2. Point that hostname's DNS at this box.
+  3. Run:  sudo mosaic sites
+     It checks the file first. A mistake is reported and NOT applied, so it
+     can't break the Mosaic site.
+EOF
+fi
 chmod 700 "$ETC" "$DATA/backups" "$DATA/state" "$DATA/run"
 
 if [[ ! -f "$ETC/box.env" ]]; then
@@ -111,6 +150,11 @@ DB_PASSWORD=$(gen_pw)
 DB_READONLY_PASSWORD=$(gen_pw)
 
 BACKUP_KEEP_DAYS=30
+
+# Shared box: max memory for the Mosaic app container, and the local-only port
+# it listens on (kept off 8080 so Tomcat & friends can have it).
+APP_MEMORY_LIMIT=2g
+APP_HOST_PORT=18080
 EOF
   umask 022
 else
@@ -148,6 +192,11 @@ cat <<EOF
  This box's public key (send it to the developer - it is NOT a secret):
 
      $AGE_PUB
+
+ Security updates install automatically (reboots, if needed, at 4am).
+ Free extended updates for 5 machines: https://ubuntu.com/pro  (sudo pro attach)
+
+ Hosting another app here? See /etc/mosaic/caddy.d/EXAMPLE.txt
 
  Useful commands:   mosaic status   mosaic logs app   mosaic help
 ============================================================================

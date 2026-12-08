@@ -13,7 +13,8 @@ Auth0 stays as-is. The database is MySQL in a container on the box.
  church box (every 5 min, outbound only) ──┘  git pull + docker pull
         │   changed? → backup DB → deploy → health check → rollback if unhealthy
         ▼
-  caddy (HTTPS) or cloudflared ─► app :8080 ─► mysql (/var/lib/mosaic/mysql)
+  caddy (HTTPS) or cloudflared ─┬─► Mosaic app ─► mysql (/var/lib/mosaic/mysql)
+                                └─► other apps (Tomcat, ...) via /etc/mosaic/caddy.d
 ```
 
 The box only makes **outbound** connections. Nothing needs to reach into the
@@ -25,7 +26,8 @@ church network to deploy or reconfigure it.
 
 ### Install (once)
 
-You need: Ubuntu 22.04/24.04 or Debian 12, 2+ CPU cores, 4 GB+ RAM, 20 GB+ disk.
+You need: Ubuntu 24.04 (or 22.04 / Debian 12), 2+ CPU cores, 20 GB+ disk, and
+4 GB RAM for Mosaic alone, **8 GB if other apps (e.g. Tomcat) share the box**.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/milesressler/mosaic-oms/main/deploy/onprem/install.sh | sudo bash
@@ -47,7 +49,17 @@ It is not a password and it's fine to email.
 
 ### Day to day
 
-There's nothing to do. Updates install themselves, and the database is backed up every night.
+There's nothing to do. Every night:
+
+* **Ubuntu security updates** install themselves. If one needs a reboot, it happens at 4am
+  and everything starts back up on its own.
+* **Mosaic updates** install within ~5 minutes of the developer releasing them
+  (plus a routine weekly rebuild early Monday morning).
+* **MySQL and Caddy patch releases** are applied weekly between 3 and 5am, after a backup.
+* **The database is backed up.**
+
+Once, for free extra years of updates: `sudo pro attach` (sign up at
+[ubuntu.com/pro](https://ubuntu.com/pro), free for up to 5 machines).
 
 | Command | What it does |
 |---|---|
@@ -57,6 +69,7 @@ There's nothing to do. Updates install themselves, and the database is backed up
 | `sudo mosaic rollback` | Go back to the previous version if a new one misbehaves |
 | `sudo mosaic backup` | Take a database backup now |
 | `sudo mosaic override` | Change a setting locally (wins over the developer's config) |
+| `sudo mosaic sites` | Check and apply site files for other apps (see below) |
 
 Backups are in `/var/lib/mosaic/backups` (30 days kept). **Copy them off the
 box regularly** (USB drive, NAS, cloud). A dead disk with no offsite copy loses
@@ -69,9 +82,59 @@ everything.
 | `/etc/mosaic/box.env` | This box's settings and generated DB passwords. Keep private. |
 | `/etc/mosaic/age.key` | Key that unlocks the developer's encrypted settings. Keep private; back it up. |
 | `/etc/mosaic/override.env` | Your local overrides (`mosaic override`) |
+| `/etc/mosaic/caddy.d/` | HTTPS sites for other apps on this box |
 | `/var/lib/mosaic/mysql` | The database |
 | `/var/lib/mosaic/backups` | Nightly dumps |
 | `/opt/mosaic/src` | Managed copy of the code. **Don't edit**: it is reset on every update. |
+
+### Hosting other apps on this box (e.g. Tomcat)
+
+Caddy owns ports 80/443 and is the front door for **every** site on the box,
+not just Mosaic. To put another app behind it with automatic HTTPS:
+
+**1. Run the app.** The easiest way is in Docker on the shared `web` network. For a
+Tomcat app shipped as a `.war`:
+
+```bash
+sudo mkdir -p /srv/tomcat/webapps
+sudo cp myapp.war /srv/tomcat/webapps/ROOT.war     # ROOT = served at "/"
+sudo docker run -d --name tomcat --network web --restart unless-stopped \
+  --memory 2g -v /srv/tomcat/webapps:/usr/local/tomcat/webapps \
+  tomcat:10.1-jdk21-temurin
+```
+
+No ports are published, so it is only reachable through Caddy. To deploy a new
+WAR, copy it over `ROOT.war` and Tomcat reloads it. To update Tomcat itself:
+`sudo docker pull tomcat:10.1-jdk21-temurin`, then `docker rm -f tomcat` and run the
+command above again.
+
+<details><summary>Prefer Tomcat installed directly with apt?</summary>
+
+```bash
+sudo apt install tomcat10      # listens on 8080. Mosaic uses 18080, so no clash.
+```
+In the site file below, use `reverse_proxy host.docker.internal:8080`.
+Then make sure 8080 is **not** open to the internet (router/firewall), so all
+traffic goes through Caddy's HTTPS. Ubuntu's automatic updates keep the
+package patched (with `pro attach` for packages from "universe").
+</details>
+
+**2. Add a site file**: `/etc/mosaic/caddy.d/tools.caddy`
+
+```
+tools.mosaicstreetministry.com {
+    reverse_proxy tomcat:8080
+}
+```
+
+**3. Point DNS** for that hostname at the box, then run `sudo mosaic sites`.
+
+`mosaic sites` checks the file before applying it. If there's a mistake it
+names the file and the line, and leaves the current sites running, so a typo
+can't take Mosaic (or anything else) offline.
+
+If the other app needs a database, give it its own MySQL container or
+database. Don't put it in Mosaic's database.
 
 ---
 
@@ -117,7 +180,11 @@ everything.
 ### Shipping code
 
 Push to `main`. Actions builds `ghcr.io/milesressler/mosaic-oms:main`; the box
-notices within ~5 minutes. Before switching it takes a DB backup, then waits up to 10
+notices within ~5 minutes. Actions also rebuilds every Monday ~2am Austin time, so
+Java/base-image security fixes ship without a code change. The box deploys
+that like any release (about 20 seconds of downtime). **GitHub pauses scheduled
+workflows after 60 days without repo activity.** If the repo goes quiet,
+re-enable it under Actions → "Build on-prem image". Before switching it takes a DB backup, then waits up to 10
 minutes for `/api/actuator/health` to report `UP`. If it never does, it rolls back
 to the last good version and holds the bad one back until you push again.
 
@@ -138,6 +205,9 @@ All remote configuration is **git**. Nothing listens for inbound connections.
 
 Any Spring property works. Write it in env-var form: `auth0.clientId` →
 `AUTH0_CLIENTID`, `mosaic.oms.something-else` → `MOSAIC_OMS_SOMETHINGELSE`.
+
+Box-only knobs live in `/etc/mosaic/box.env`: `APP_MEMORY_LIMIT` (default
+`2g`) and `APP_HOST_PORT` (default `18080`, local-only).
 
 Precedence, lowest to highest: `application.yml` → `config/app.env` →
 `config/secrets.env` → box `/etc/mosaic/override.env`.

@@ -6,3 +6,6 @@
 	encode zstd gzip
 	reverse_proxy app:8080
 }
+
+# Other apps on this box: one file per site in /etc/mosaic/caddy.d/*.caddy
+import /etc/caddy/sites/*.caddy
