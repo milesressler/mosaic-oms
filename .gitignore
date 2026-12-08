@@ -20,6 +20,7 @@ scripts/venv
 bin/
 !**/src/main/**/bin/
 !**/src/test/**/bin/
+!deploy/onprem/bin/
 
 ### IntelliJ IDEA ###
 .idea
